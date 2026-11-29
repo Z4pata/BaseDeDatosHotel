@@ -104,7 +104,53 @@ BEGIN
 END; 
 GO
 
--- 6. Actualiza el estado de una habitacion al hacer una reserva
+-- 6. Actualiza una factura cuando se contrata un servicio
+CREATE OR ALTER TRIGGER trg_ActualizarFacturaPorServicio
+ON RESERVA_SERVICIO
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- Validar que exista una factura para cada reserva afectada
+    IF EXISTS
+    (
+        SELECT 1
+        FROM
+        (
+            SELECT DISTINCT ID_reserva
+            FROM inserted
+        ) AS reservas
+        LEFT JOIN dbo.FACTURA AS f
+            ON f.ID_reserva = reservas.ID_reserva
+        WHERE f.ID_factura IS NULL
+    )
+    BEGIN
+        THROW 51002,
+            'No existe una factura asociada a una de las reservas.',
+            1;
+    END;
+
+    -- Agrupar por reserva para soportar varios servicios
+    -- insertados en la misma operación
+    ;WITH TotalesServicios AS
+    (
+        SELECT
+            ID_reserva,
+            SUM(subtotal) AS total_servicios
+        FROM inserted
+        GROUP BY ID_reserva
+    )
+    UPDATE f
+    SET f.total_factura =
+        f.total_factura + ts.total_servicios
+    FROM dbo.FACTURA AS f
+    INNER JOIN TotalesServicios AS ts
+        ON ts.ID_reserva = f.ID_reserva;
+END;
+GO
+
+-- 7. Actualiza el estado de una habitacion al hacer una reserva
 CREATE TRIGGER trg_MarcarHabitacionOcupada 
 ON RESERVA_HABITACION 
 AFTER INSERT 
@@ -116,7 +162,99 @@ BEGIN
 END; 
 GO
 
--- 7. Actualiza el estado de una habitacion al terminar la reserva
+-- 8. Generar factura al reservar una habitacion
+CREATE OR ALTER TRIGGER trg_GenerarFacturaReservaHabitacion
+ON RESERVA_HABITACION
+AFTER INSERT
+AS
+BEGIN
+    DECLARE @ReservasAfectadas TABLE
+    (
+        ID_reserva INT PRIMARY KEY
+    );
+
+    INSERT INTO @ReservasAfectadas (ID_reserva)
+    SELECT DISTINCT ID_reserva
+    FROM inserted;
+
+    -- Validar que existan fechas válidas para calcular las noches
+    IF EXISTS
+    (
+        SELECT 1
+        FROM @ReservasAfectadas ra
+        INNER JOIN dbo.RESERVA r
+            ON r.ID_reserva = ra.ID_reserva
+        WHERE r.fecha_entrada IS NULL
+           OR r.fecha_salida IS NULL
+           OR r.fecha_salida <= r.fecha_entrada
+    )
+    BEGIN
+        THROW 51001,
+            'No se puede generar la factura porque la reserva no tiene fechas válidas.',
+            1;
+    END;
+
+    DECLARE @TotalesPorReserva TABLE
+    (
+        ID_reserva INT PRIMARY KEY,
+        total_factura DECIMAL(18, 2)
+    );
+
+    -- Recalcular el total de cada reserva afectada
+    INSERT INTO @TotalesPorReserva
+    (
+        ID_reserva,
+        total_factura
+    )
+    SELECT
+        ra.ID_reserva,
+        SUM(
+            CAST(t.precio_habitacion AS DECIMAL(18, 2))
+            * DATEDIFF(DAY, r.fecha_entrada, r.fecha_salida)
+        ) AS total_factura
+    FROM @ReservasAfectadas ra
+    INNER JOIN dbo.RESERVA r
+        ON r.ID_reserva = ra.ID_reserva
+    INNER JOIN dbo.RESERVA_HABITACION rh
+        ON rh.ID_reserva = r.ID_reserva
+    INNER JOIN dbo.HABITACION h
+        ON h.ID_habitacion = rh.ID_habitacion
+    INNER JOIN dbo.TIPO_HABITACION t
+        ON t.ID_tipo_habitacion = h.ID_tipo_habitacion
+    GROUP BY
+        ra.ID_reserva;
+
+    -- Si ya existe una factura, actualizar su total
+    UPDATE f
+    SET f.total_factura = t.total_factura
+    FROM dbo.FACTURA f
+    INNER JOIN @TotalesPorReserva t
+        ON t.ID_reserva = f.ID_reserva;
+
+    -- Si no existe una factura, crearla
+    INSERT INTO dbo.FACTURA
+    (
+        ID_reserva,
+        fecha_factura,
+        total_factura,
+        estado
+    )
+    SELECT
+        t.ID_reserva,
+        GETDATE(),
+        t.total_factura,
+        'PENDIENTE'
+    FROM @TotalesPorReserva t
+    WHERE NOT EXISTS
+    (
+        SELECT 1
+        FROM dbo.FACTURA f
+        WHERE f.ID_reserva = t.ID_reserva
+    );
+END;
+GO
+
+-- 9. Actualiza el estado de una habitacion al terminar la reserva
 CREATE TRIGGER trg_LiberarHabitacion 
 ON RESERVA_HABITACION 
 AFTER DELETE 
